@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""
+Secure Plain-Text Editor (single-file)
+
+Features:
+- Open an encrypted file (custom binary format) and prompt for password.
+- If password is correct the plaintext is revealed and can be edited.
+- Save encrypted files (password-derived key using PBKDF2 + AES-GCM).
+- Save button to quickly overwrite the currently open encrypted file.
+- Double-click support: opening a .pxt file directly will launch the app and open it.
+
+Dependencies:
+    pip install cryptography
+
+Usage:
+    python secure_text_editor.py [optional_file.pxt]
+
+Security notes:
+- Choose a strong password. If you lose it the file cannot be recovered.
+- The code uses PBKDF2-HMAC-SHA256 with 200k iterations to derive a 32-byte key.
+- This is a simple utility intended for convenience, not a replacement for audited encryption solutions.
+"""
+
+import os
+import sys
+import tkinter as tk
+from tkinter import filedialog, messagebox, scrolledtext
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.backends import default_backend
+
+MAGIC = b'PXT1'
+SALT_SIZE = 16
+NONCE_SIZE = 12
+KDF_ITERS = 200_000
+
+
+def derive_key(password: str, salt: bytes) -> bytes:
+    password_bytes = password.encode('utf-8')
+    kdf = PBKDF2HMAC(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=salt,
+        iterations=KDF_ITERS,
+        backend=default_backend()
+    )
+    return kdf.derive(password_bytes)
+
+
+class SecureTextEditor:
+    
+    def __init__(self, root):
+        self.root = root
+        self.root.title('CryptoNote v1.0')
+        self.filename = None
+        self.is_unlocked = False
+        self.current_password = None
+        self.root.minsize(800, 400)
+
+        # Top frame: password entry and actions
+        top = tk.Frame(root)
+        top.pack(fill='x', padx=6, pady=6)
+
+        tk.Label(top, text='Password:').pack(side='left')
+        self.pw_entry = tk.Entry(top, show='*', width=30)
+        # Show password button
+        self.show_pw_btn = tk.Button(top, text='Show (10s)', command=lambda: self.show_password_temp())
+        self.show_pw_btn.pack(side='left', padx=(6, 6))
+        self.pw_entry.pack(side='left', padx=(6, 6))
+
+        self.unlock_btn = tk.Button(top, text='Edit', width=6, command=self.toggle_unlock)
+        self.unlock_btn.pack(side='left' , padx=2)
+
+        tk.Button(top, text='Open Encrypted...', command=self.open_encrypted).pack(side='left', padx=2)
+        tk.Button(top, text='Save', command=self.save_encrypted).pack(side='left', padx=2)
+        tk.Button(top, text='Save Encrypted As...', command=self.save_encrypted_as).pack(side='left', padx=2)
+        tk.Button(top, text='New (clear)', command=self.new_file).pack(side='left', padx=2)
+        tk.Button(top, text='About', command=self.show_about).pack(side='right', padx=13)
+
+        # Text area
+        self.text = scrolledtext.ScrolledText(root, wrap='word', width=80, height=25, font=("Courier", 12), fg="yellow", bg="black", insertbackground="yellow" )
+        self.text.pack(fill='both', expand=True, padx=2, pady=(0, 6))
+        self.text.config(state='disabled')
+
+        # Track Edit State
+        self.is_modified = False
+        # self.text.bind("<<Modified>>", self.on_modified)
+
+        # Status bar
+        self.status = tk.Label(root, text='Locked — no file loaded', anchor='w')
+        self.status.pack(fill='x')
+
+        # Override close button
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+    
+    def on_modified(self, event=None):
+        self.is_modified = True
+        self.text.edit_modified(False)  # Reset modified flag
+
+    def show_about(self):
+        about_text = (
+        "CryptoNote (Plane Text Editor)\n"
+        "Version 1.0\n\n"
+        "A lightweight encrypted text editor free to use.\n"
+        "You can safely open, edit, and save encrypted text files "
+        "that work across Windows computers using the same password.\n\n"
+        "Encryption: AES-GCM with PBKDF2 (SHA-256, 200k iterations)\n\n"
+        "IMPORTANT!\n   The only way to open the file is to enter the \n"
+        "   correct password. It's the only way, there is no masterkey \n"
+        "   or any other ways to retrieve the information in the file.\n\n"
+        "Created with Python + Tkinter.\n\n"
+        "For more information and updates on CryptoNote go to:\n"
+        "https://www.adeste.se/cryptonote\n\n\n\n"
+        "Build 2025112301"
+        )
+        messagebox.showinfo("About", about_text)
+       
+    def show_password_temp(self):
+        # Temporarily show password for 10 seconds
+        self.pw_entry.config(show='')
+        self.root.after(10000, lambda: self.pw_entry.config(show='*'))
+        
+    def set_status(self, msg: str):
+        self.status.config(text=msg)
+
+    def toggle_unlock(self):
+        if self.is_unlocked:
+            self.lock()
+        else:
+            pw = self.pw_entry.get()
+            if not pw:
+                messagebox.showwarning('Password required', 'Enter a password to unlock/edit.')
+                return
+            self.current_password = pw
+            self.is_modified = True
+            self.unlock()
+
+    def unlock(self):
+        self.is_unlocked = True
+        self.text.config(state='normal')
+        self.unlock_btn.config(text='Lock', width=6)
+        self.is_modified = True
+        self.root.title('CryptoNote v1.0         << Unsaved >>')
+        
+    def lock(self):
+        self.is_unlocked = False
+        self.current_password = None
+        self.text.config(state='disabled')
+        self.unlock_btn.config(text='Edit')
+        self.set_status('Locked')
+
+    def new_file(self):
+        if self.is_unlocked and self.confirm_discard():
+            pass
+        else:
+            if not self.is_unlocked and not self.confirm_discard():
+                return
+        self.filename = None
+        self.text.config(state='normal')
+        self.text.delete('1.0', tk.END)
+        self.pw_entry.delete(0, tk.END)
+        self.current_password = None
+        self.is_unlocked = False
+        self.unlock()
+        self.set_status('New file — locked')
+
+    def confirm_discard(self) -> bool:
+        content = self.text.get('1.0', tk.END).strip()
+        if content:
+            return messagebox.askyesno('Discard changes?', 'The editor contains text. Discard changes?')
+        return True
+
+    def open_encrypted(self, path=None):
+        if not path:
+            path = filedialog.askopenfilename(title='Open encrypted file', filetypes=[('Encrypted files', '*.pxt'), ('All files', '*.*')])
+        if not path:
+            return
+        try:
+            with open(path, 'rb') as f:
+                data = f.read()
+            if len(data) < 4 + SALT_SIZE + NONCE_SIZE:
+                raise ValueError('File too short or corrupt')
+            if not data.startswith(MAGIC):
+                raise ValueError('Unrecognized file format')
+
+            salt = data[4:4 + SALT_SIZE]
+            nonce = data[4 + SALT_SIZE:4 + SALT_SIZE + NONCE_SIZE]
+            ciphertext = data[4 + SALT_SIZE + NONCE_SIZE:]
+
+            pw = self.pw_entry.get()
+            if not pw:
+                import tkinter.simpledialog as simpledialog
+                pw = simpledialog.askstring('Password' , 'Enter password for file:                             ', show='*')
+            if pw is None:
+                return
+
+            key = derive_key(pw, salt)
+            aesgcm = AESGCM(key)
+            try:
+                plaintext = aesgcm.decrypt(nonce, ciphertext, None)
+            except Exception:
+                messagebox.showerror('Decrypt failed', 'Wrong password or corrupt file.')
+                return
+
+            text = plaintext.decode('utf-8')
+            self.filename = path
+            self.text.config(state='normal')
+            self.text.delete('1.0', tk.END)
+            self.text.insert('1.0', text)
+            self.pw_entry.delete(0, tk.END)
+            self.pw_entry.insert(0, pw)
+            self.current_password = pw
+            self.lock()
+            self.set_status(f'Opened: {os.path.basename(path)} — unlocked')
+        except Exception as e:
+            messagebox.showerror('Open failed', f'Failed to open file: {e}')
+
+    def save_encrypted(self):
+        if not self.is_unlocked or not self.filename:
+            self.save_encrypted_as()
+            return
+        try:
+            pw = self.current_password or self.pw_entry.get()
+            if not pw:
+                messagebox.showerror('No password', 'Password required to save the file.')
+                return
+            plaintext = self.text.get('1.0', tk.END)
+            salt = os.urandom(SALT_SIZE)
+            key = derive_key(pw, salt)
+            aesgcm = AESGCM(key)
+            nonce = os.urandom(NONCE_SIZE)
+            ciphertext = aesgcm.encrypt(nonce, plaintext.encode('utf-8'), None)
+            with open(self.filename, 'wb') as f:
+                f.write(MAGIC + salt + nonce + ciphertext)
+            self.is_modified = False
+            self.root.title('CryptoNote v1.0')
+            self.lock()
+            self.set_status(f'Saved: {os.path.basename(self.filename)}')
+        except Exception as e:
+            messagebox.showerror('Save failed', f'Failed to save file: {e}')
+
+    def save_encrypted_as(self):
+        if not self.is_unlocked:
+            pw = self.pw_entry.get()
+            if not pw:
+                import tkinter.simpledialog as simpledialog
+                pw = simpledialog.askstring('Password', 'Enter a password to encrypt with:', show='*')
+            if pw is None:
+                return
+            self.current_password = pw
+        else:
+            pw = self.current_password or self.pw_entry.get()
+            if not pw:
+                import tkinter.simpledialog as simpledialog
+                pw = simpledialog.askstring('Password', 'Enter a password to encrypt with:', show='*')
+            if pw is None:
+                return
+            self.current_password = pw
+
+        path = filedialog.asksaveasfilename(title='Save encrypted as', defaultextension='.pxt', filetypes=[('Encrypted files', '*.pxt'), ('All files', '*.*')])
+        if not path:
+            return
+        try:
+            plaintext = self.text.get('1.0', tk.END)
+            salt = os.urandom(SALT_SIZE)
+            key = derive_key(self.current_password, salt)
+            aesgcm = AESGCM(key)
+            nonce = os.urandom(NONCE_SIZE)
+            ciphertext = aesgcm.encrypt(nonce, plaintext.encode('utf-8'), None)
+            with open(path, 'wb') as f:
+             f.write(MAGIC + salt + nonce + ciphertext)
+            self.filename = path
+            self.set_status(f'Saved encrypted: {os.path.basename(path)}')
+            self.root.title('CryptoNote v1.0')
+            self.lock()
+            messagebox.showinfo('Saved', 'File saved (encrypted). You can open it on another computer using this program and the same password.')
+            self.text.edit_modified(False)  # Reset modified flag
+        except Exception as e:
+            messagebox.showerror('Save failed', f'Failed to save file: {e}')
+
+    def on_close(self):
+        if self.is_modified:
+            if not messagebox.askyesno("Unsaved Changes?", 
+                                       "You have been in Edit mode!\nDo you really want to exit without saving?"):
+                return  # Cancel close
+        self.root.destroy()
+
+if __name__ == '__main__':
+    root = tk.Tk()
+    app = SecureTextEditor(root)
+
+    # Support opening file via double-click or command-line argument
+    if len(sys.argv) > 1:
+        file_to_open = sys.argv[1]
+        if os.path.isfile(file_to_open):
+            root.after(200, lambda: app.open_encrypted(file_to_open))
+
+    root.mainloop()
