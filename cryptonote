@@ -56,7 +56,9 @@ class SecureTextEditor:
         self.filename = None
         self.is_unlocked = False
         self.current_password = None
-        self.root.minsize(800, 400)
+        self.current_password_original = None
+        self.current_password_changed = False
+        self.root.minsize(846, 400)
 
         # Top frame: password entry and actions
         top = tk.Frame(root)
@@ -73,7 +75,7 @@ class SecureTextEditor:
         self.unlock_btn.pack(side='left' , padx=2)
 
         tk.Button(top, text='Open Encrypted...', command=self.open_encrypted).pack(side='left', padx=2)
-        tk.Button(top, text='Save', command=self.save_encrypted).pack(side='left', padx=2)
+        tk.Button(top, text='Save/Lock', command=self.save_encrypted).pack(side='left', padx=2)
         tk.Button(top, text='Save Encrypted As...', command=self.save_encrypted_as).pack(side='left', padx=2)
         tk.Button(top, text='New (clear)', command=self.new_file).pack(side='left', padx=2)
         tk.Button(top, text='About', command=self.show_about).pack(side='right', padx=13)
@@ -112,7 +114,7 @@ class SecureTextEditor:
         "Created with Python + Tkinter.\n\n"
         "For more information and updates on CryptoNote go to:\n"
         "https://www.adeste.se/cryptonote\n\n\n\n"
-        "Build 2025112301"
+        "Build 2025120501"
         )
         messagebox.showinfo("About", about_text)
        
@@ -124,7 +126,17 @@ class SecureTextEditor:
     def set_status(self, msg: str):
         self.status.config(text=msg)
 
+    def password_change(self):
+        if self.current_password == self.pw_entry.get() or self.pw_entry.get() == '':
+            self.current_password_changed = False
+            self.root.title('CryptoNote v1.0')
+            return
+        else:
+            messagebox.showwarning('Password changed', 'The password has been change during\nthis session.\nYour options:\n1 - Check password and use Lock/Edit then Save\n2 - Use "Save as" function.')
+            self.root.title('CryptoNote v1.0      Password change!')
+    
     def toggle_unlock(self):
+        self.password_change()
         if self.is_unlocked:
             self.lock()
         else:
@@ -133,7 +145,7 @@ class SecureTextEditor:
                 messagebox.showwarning('Password required', 'Enter a password to unlock/edit.')
                 return
             self.current_password = pw
-            self.is_modified = True
+            # self.is_modified = True
             self.unlock()
 
     def unlock(self):
@@ -141,11 +153,10 @@ class SecureTextEditor:
         self.text.config(state='normal')
         self.unlock_btn.config(text='Lock', width=6)
         self.is_modified = True
-        self.root.title('CryptoNote v1.0         << Unsaved >>')
         
     def lock(self):
         self.is_unlocked = False
-        self.current_password = None
+        # self.current_password = None
         self.text.config(state='disabled')
         self.unlock_btn.config(text='Edit')
         self.set_status('Locked')
@@ -212,12 +223,15 @@ class SecureTextEditor:
             self.pw_entry.insert(0, pw)
             self.current_password = pw
             self.lock()
+            self.current_password_changed = False
             self.set_status(f'Opened: {os.path.basename(path)} — unlocked')
         except Exception as e:
             messagebox.showerror('Open failed', f'Failed to open file: {e}')
 
     def save_encrypted(self):
-        if not self.is_unlocked or not self.filename:
+        self.password_change()
+        if self.current_password_changed or not self.filename:
+            messagebox.showerror('>>Save as', 'skickas till save as')
             self.save_encrypted_as()
             return
         try:
